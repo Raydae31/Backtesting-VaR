@@ -317,6 +317,26 @@ def binomial_confidence_bounds(n_obs: int, alpha: float, conf: float = 0.95) -> 
 
 
 # ==============================================================================
+# EXIGENCES EN FONDS PROPRES (EFP) — APPROCHE MODELES INTERNES (BALE II/III)
+# ==============================================================================
+def compute_efp(df: pd.DataFrame, var_col: str, k: float, window: int = 60) -> pd.DataFrame:
+    """
+    EFP_t = max( VaR_t-1 ; k * moyenne_60j(VaR) ) * sqrt(10)
+
+    - VaR_t-1 : dernière VaR (1 jour) disponible en valeur absolue
+    - moyenne_60j : moyenne mobile des VaR (1 jour, valeur absolue) sur 'window' jours
+    - k : facteur multiplicateur réglementaire (zone Trafic Light)
+    - sqrt(10) : conversion VaR 1 jour -> VaR 10 jours (horizon réglementaire)
+    """
+    out = df.copy()
+    var_abs = out[var_col].abs()
+    out["var_abs"] = var_abs
+    out["var_moy_60j"] = var_abs.rolling(window=window, min_periods=1).mean()
+    out["efp"] = np.maximum(var_abs, k * out["var_moy_60j"]) * np.sqrt(10)
+    return out
+
+
+# ==============================================================================
 # EN-TETE
 # ==============================================================================
 st.markdown(
@@ -409,12 +429,17 @@ ind_res = christoffersen_independence_test(df_bt["violation"].values)
 joint_res = christoffersen_joint_test(kupiec_res["LR"], ind_res["LR_ind"])
 tl = traffic_light_zone(n_viol, n_obs)
 lo, hi = binomial_confidence_bounds(n_obs, alpha)
+df_efp = compute_efp(df_bt, var_col="var_estimee", k=tl["multiplicateur"])
+efp_dernier = df_efp["efp"].iloc[-1]
+var_t1_dernier = df_efp["var_abs"].iloc[-1]
+var_moy60_dernier = df_efp["var_moy_60j"].iloc[-1]
+composante_active = "VaR_t-1" if var_t1_dernier >= tl["multiplicateur"] * var_moy60_dernier else "k × moyenne 60j"
 
 # ==============================================================================
 # NAVIGATION PRINCIPALE
 # ==============================================================================
-tab_overview, tab_violations, tab_kupiec, tab_christoffersen, tab_traffic, tab_report = st.tabs(
-    ["🏠 Vue d'ensemble", "📉 Violations", "📊 Kupiec", "🔗 Christoffersen", "🚦 Trafic Light", "📋 Rapport"]
+tab_overview, tab_violations, tab_kupiec, tab_christoffersen, tab_traffic, tab_efp, tab_report = st.tabs(
+    ["🏠 Vue d'ensemble", "📉 Violations", "📊 Kupiec", "🔗 Christoffersen", "🚦 Trafic Light", "💰 EFP", "📋 Rapport"]
 )
 
 # ------------------------------------------------------------------------------
@@ -454,9 +479,12 @@ with tab_overview:
         verdict_k = "Non rejetée" if not kupiec_res["reject"] else "Rejetée"
         kpi_card("Kupiec — H0", verdict_k, f"p-value {kupiec_res['p_value']:.4f}")
     with o3:
-        verdict_i = "N/A" if ind_res["reject"] is None else ("Non rejetée" if not ind_res["reject"] else "Rejetée")
-        kpi_card("Christoffersen — H0", verdict_i,
-                  f"p-value {ind_res['p_value']:.4f}" if np.isfinite(ind_res["p_value"]) else "")
+        if ind_res["reject"] is None:
+            verdict_i, foot_i = "N/A", "aucune violation consécutive (n₁₁=0)"
+        else:
+            verdict_i = "Non rejetée" if not ind_res["reject"] else "Rejetée"
+            foot_i = f"p-value {ind_res['p_value']:.4f}"
+        kpi_card("Christoffersen — H0", verdict_i, foot_i)
     with o4:
         kpi_card("Zone Trafic Light", tl["zone"], f"multiplicateur {tl['multiplicateur']:.2f}")
 
@@ -638,8 +666,27 @@ $$
                 verdict_box("✅ H0 non rejetée",
                             "Les violations apparaissent indépendantes dans le temps.", GREEN)
             else:
-                verdict_box("ℹ️ Non concluant",
-                             "Trop peu de violations observées pour estimer la statistique.", SLATE)
+                if ind_res["n11"] == 0 and ind_res["n01"] > 0:
+                    cause = (
+                        f"Sur les {n_viol} violations observées, aucune n'a été suivie "
+                        f"d'une violation le lendemain (n₁₁ = 0). La probabilité de "
+                        f"transition π₁₁ ne peut donc pas être estimée séparément de "
+                        f"π₀₁, ce qui rend la statistique LR_ind incalculable. Ce n'est "
+                        f"pas un défaut du modèle : avec un nombre de violations aussi "
+                        f"faible, il est structurellement peu probable d'observer deux "
+                        f"violations consécutives, même en l'absence de clustering réel. "
+                        f"À l'inverse, cela suggère plutôt l'absence de regroupement "
+                        f"visible des violations sur la période."
+                    )
+                elif n_viol == 0:
+                    cause = "Aucune violation n'a été observée sur la période : il n'y a pas de transition à analyser."
+                else:
+                    cause = (
+                        "Le nombre de violations est trop faible ou leur répartition trop "
+                        "particulière pour estimer de façon fiable les probabilités de "
+                        "transition entre états."
+                    )
+                verdict_box("ℹ️ Non concluant", cause, SLATE)
 
     with sub_cc:
         st.markdown(
@@ -673,7 +720,13 @@ $$
                         "Le modèle satisfait à la fois la couverture non conditionnelle "
                         "et l'indépendance des violations.", GREEN)
         else:
-            verdict_box("ℹ️ Non concluant", "Test non concluant.", SLATE)
+            verdict_box(
+                "ℹ️ Non concluant",
+                "LR_cc dépend de LR_ind (composante d'indépendance), qui n'a pas pu être "
+                "calculée — voir l'explication dans l'onglet « Indépendance » ci-dessus "
+                "(absence de violations consécutives, n₁₁ = 0).",
+                SLATE,
+            )
 
 # ------------------------------------------------------------------------------
 # ONGLET 4 — TRAFIC LIGHT
@@ -722,7 +775,85 @@ with tab_traffic:
     )
 
 # ------------------------------------------------------------------------------
-# ONGLET 5 — RAPPORT
+# ONGLET 5 — EXIGENCES EN FONDS PROPRES (EFP)
+# ------------------------------------------------------------------------------
+with tab_efp:
+    section_header("Étape 6", "Exigences en Fonds Propres (EFP) — Approche modèles internes")
+
+    st.markdown(
+        r"""
+**Approche modèles internes (Bâle II/III)** : l'exigence en fonds propres au
+titre du risque de marché est calculée à partir de la VaR, ajustée du
+multiplicateur réglementaire $k$ déterminé par la zone Trafic Light, et
+convertie sur un horizon réglementaire de 10 jours.
+
+$$
+EFP_t = \max\Big(VaR_{t-1} \;;\; k \times \overline{VaR}_{60j}\Big) \times \sqrt{10}
+$$
+
+avec : $VaR_{t-1}$ la dernière VaR (1 jour, valeur absolue) disponible,
+$\overline{VaR}_{60j}$ la moyenne mobile des VaR (1 jour) sur les 60 derniers
+jours, $k$ le facteur multiplicateur (issu du Trafic Light), et $\sqrt{10}$ le
+facteur de conversion VaR 1 jour → VaR 10 jours.
+"""
+    )
+
+    e1, e2, e3, e4 = st.columns(4)
+    with e1:
+        kpi_card("Facteur k (Trafic Light)", f"{tl['multiplicateur']:.2f}", f"Zone {tl['zone']}")
+    with e2:
+        kpi_card("VaR_t-1 (dernière)", f"{var_t1_dernier:,.0f}".replace(",", " "), "MAD, 1 jour")
+    with e3:
+        kpi_card("Moyenne VaR 60j", f"{var_moy60_dernier:,.0f}".replace(",", " "), "MAD, 1 jour")
+    with e4:
+        kpi_card("EFP (dernière date)", f"{efp_dernier:,.0f}".replace(",", " "), "MAD, horizon 10 jours")
+
+    verdict_box(
+        "Composante retenue",
+        f"À la dernière date, le maximum est atteint par <b>{composante_active}</b> "
+        f"— c'est cette composante (avant application de √10) qui détermine l'EFP.",
+        GOLD,
+    )
+
+    fig_efp = go.Figure()
+    fig_efp.add_trace(go.Scatter(
+        x=df_efp["value_date"], y=df_efp["var_abs"], mode="lines",
+        name="VaR (1 jour)", line=dict(color=BLUE, width=1.3),
+    ))
+    fig_efp.add_trace(go.Scatter(
+        x=df_efp["value_date"], y=tl["multiplicateur"] * df_efp["var_moy_60j"], mode="lines",
+        name="k × moyenne VaR 60j", line=dict(color=GOLD, width=1.3, dash="dot"),
+    ))
+    fig_efp.add_trace(go.Scatter(
+        x=df_efp["value_date"], y=df_efp["efp"], mode="lines",
+        name="EFP (horizon 10 jours)", line=dict(color=RED, width=2),
+    ))
+    fig_efp.update_layout(
+        **PLOT_TEMPLATE, title="Évolution de l'EFP dans le temps",
+        xaxis_title="Date", yaxis_title="Montant (MAD)", height=420,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(fig_efp, use_container_width=True)
+
+    st.markdown("##### Détail des 10 dernières observations")
+    st.dataframe(
+        df_efp[["value_date", "var_abs", "var_moy_60j", "efp"]].tail(10).rename(
+            columns={
+                "value_date": "Date", "var_abs": "VaR (1j, abs.)",
+                "var_moy_60j": "Moyenne VaR 60j", "efp": "EFP (10j)",
+            }
+        ),
+        use_container_width=True, hide_index=True,
+    )
+
+    st.caption(
+        "Le facteur multiplicateur k provient de la classification Trafic Light "
+        "(onglet précédent) et reflète la qualité du modèle de VaR sur la période "
+        "de backtesting analysée."
+    )
+
+# ------------------------------------------------------------------------------
+# ONGLET 6 — RAPPORT
 # ------------------------------------------------------------------------------
 with tab_report:
     section_header("Synthèse", "Rapport complet du backtesting")
@@ -736,7 +867,8 @@ with tab_report:
                 "Christoffersen (indépendance) — p-value", "Christoffersen (indépendance) — Décision (5%)",
                 "Couverture conditionnelle — LR_cc", "Couverture conditionnelle — p-value",
                 "Couverture conditionnelle — Décision (5%)", "Zone Trafic Light",
-                "Facteur multiplicateur indicatif",
+                "Facteur multiplicateur indicatif", "VaR_t-1 (dernière, MAD)",
+                "Moyenne VaR 60j (dernière, MAD)", "EFP (dernière date, MAD, horizon 10j)",
             ],
             "Valeur": [
                 n_obs, n_viol, f"{taux_viol:.2%}", f"{alpha:.2%}",
@@ -749,14 +881,18 @@ with tab_report:
                 f"{joint_res['p_value']:.4f}" if np.isfinite(joint_res["p_value"]) else "N/A",
                 "Rejetée" if joint_res["reject"] else ("Non rejetée" if joint_res["reject"] is False else "N/A"),
                 tl["zone"], f"{tl['multiplicateur']:.2f}",
+                f"{var_t1_dernier:,.2f}", f"{var_moy60_dernier:,.2f}", f"{efp_dernier:,.2f}",
             ],
         }
     )
-    st.dataframe(summary_df, use_container_width=True, hide_index=True, height=560)
+    st.dataframe(summary_df, use_container_width=True, hide_index=True, height=620)
 
     summary_buf = io.BytesIO()
     with pd.ExcelWriter(summary_buf, engine="openpyxl") as writer:
         df_bt.to_excel(writer, sheet_name="Donnees_Backtesting", index=False)
+        df_efp[["value_date", "var_abs", "var_moy_60j", "efp"]].to_excel(
+            writer, sheet_name="EFP", index=False
+        )
         summary_df.to_excel(writer, sheet_name="Synthese", index=False)
 
     st.download_button(
@@ -764,6 +900,7 @@ with tab_report:
         data=summary_buf.getvalue(), file_name="rapport_backtesting_var.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
 
 st.markdown("<br>", unsafe_allow_html=True)
 st.caption(
