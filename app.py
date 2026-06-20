@@ -188,10 +188,16 @@ def compute_violations(df: pd.DataFrame, pnl_col: str, var_col: str) -> pd.DataF
     return out
 
 
+# Valeurs critiques fixes du référentiel théorique (mémoire), seuil 1%
+CHI2_CRIT_1DDL = 6.635   # chi2_{0.99 ; 1}  -> Kupiec, Christoffersen indépendance
+CHI2_CRIT_2DDL = 9.210   # chi2_{0.99 ; 2}  -> Christoffersen couverture conditionnelle
+
+
 # ==============================================================================
 # TEST DE KUPIEC (POF)
 # ==============================================================================
-def kupiec_test(n_violations: int, n_obs: int, alpha: float) -> dict:
+def kupiec_test(n_violations: int, n_obs: int, alpha: float,
+                 decision_method: str = "pvalue", seuil_pvalue: float = 0.05) -> dict:
     x, n = n_violations, n_obs
     if n == 0:
         return {"LR": np.nan, "p_value": np.nan, "reject": None, "pi_hat": np.nan}
@@ -215,7 +221,11 @@ def kupiec_test(n_violations: int, n_obs: int, alpha: float) -> dict:
 
     LR = max(-2 * (ll_alpha - ll_pihat), 0)
     p_value = 1 - chi2.cdf(LR, df=1)
-    reject = p_value < 0.05
+
+    if decision_method == "critical":
+        reject = LR > CHI2_CRIT_1DDL
+    else:
+        reject = p_value < seuil_pvalue
 
     return {"LR": LR, "p_value": p_value, "reject": reject, "pi_hat": pi_hat}
 
@@ -223,7 +233,8 @@ def kupiec_test(n_violations: int, n_obs: int, alpha: float) -> dict:
 # ==============================================================================
 # TEST DE CHRISTOFFERSEN
 # ==============================================================================
-def christoffersen_independence_test(violations: np.ndarray) -> dict:
+def christoffersen_independence_test(violations: np.ndarray,
+                                      decision_method: str = "pvalue", seuil_pvalue: float = 0.05) -> dict:
     v = violations.astype(int)
     n00 = n01 = n10 = n11 = 0
     for i in range(1, len(v)):
@@ -260,7 +271,13 @@ def christoffersen_independence_test(violations: np.ndarray) -> dict:
     LR_ind = -2 * (ll_restricted - ll_unrestricted)
     LR_ind = max(LR_ind, 0) if np.isfinite(LR_ind) else np.nan
     p_value = 1 - chi2.cdf(LR_ind, df=1) if np.isfinite(LR_ind) else np.nan
-    reject = (p_value < 0.05) if np.isfinite(p_value) else None
+
+    if not np.isfinite(LR_ind):
+        reject = None
+    elif decision_method == "critical":
+        reject = LR_ind > CHI2_CRIT_1DDL
+    else:
+        reject = p_value < seuil_pvalue
 
     return {
         "LR_ind": LR_ind, "p_value": p_value, "reject": reject,
@@ -269,12 +286,17 @@ def christoffersen_independence_test(violations: np.ndarray) -> dict:
     }
 
 
-def christoffersen_joint_test(lr_pof: float, lr_ind: float) -> dict:
+def christoffersen_joint_test(lr_pof: float, lr_ind: float,
+                               decision_method: str = "pvalue", seuil_pvalue: float = 0.05) -> dict:
     if not (np.isfinite(lr_pof) and np.isfinite(lr_ind)):
         return {"LR_cc": np.nan, "p_value": np.nan, "reject": None}
     LR_cc = lr_pof + lr_ind
     p_value = 1 - chi2.cdf(LR_cc, df=2)
-    return {"LR_cc": LR_cc, "p_value": p_value, "reject": p_value < 0.05}
+    if decision_method == "critical":
+        reject = LR_cc > CHI2_CRIT_2DDL
+    else:
+        reject = p_value < seuil_pvalue
+    return {"LR_cc": LR_cc, "p_value": p_value, "reject": reject}
 
 
 # ==============================================================================
@@ -317,22 +339,22 @@ def binomial_confidence_bounds(n_obs: int, alpha: float, conf: float = 0.95) -> 
 
 
 # ==============================================================================
-# EXIGENCES EN FONDS PROPRES (EFP) — APPROCHE MODELES INTERNES (BALE II/III)
+# EXIGENCES EN FONDS PROPRES (EFP) — APPROCHE MODELES INTERNES (BALE II)
 # ==============================================================================
-def compute_efp(df: pd.DataFrame, var_col: str, k: float, window: int = 60) -> pd.DataFrame:
+def compute_efp(df: pd.DataFrame, var_col: str, k_add: float, window: int = 60) -> pd.DataFrame:
     """
-    EFP_t = max( VaR_t-1 ; k * moyenne_60j(VaR) ) * sqrt(10)
+    FP_t = max( VaR_t ; (3 + k_add) * moyenne_60j(VaR) )
 
-    - VaR_t-1 : dernière VaR (1 jour) disponible en valeur absolue
+    - VaR_t : VaR (1 jour) du jour courant, en valeur absolue
     - moyenne_60j : moyenne mobile des VaR (1 jour, valeur absolue) sur 'window' jours
-    - k : facteur multiplicateur réglementaire (zone Trafic Light)
-    - sqrt(10) : conversion VaR 1 jour -> VaR 10 jours (horizon réglementaire)
+    - k_add : facteur de majoration additionnel (0 en zone Verte, jusqu'à 0,85 en
+      zone Jaune, 1,00 en zone Rouge), tel que (3 + k_add) = multiplicateur Trafic Light
     """
     out = df.copy()
     var_abs = out[var_col].abs()
     out["var_abs"] = var_abs
     out["var_moy_60j"] = var_abs.rolling(window=window, min_periods=1).mean()
-    out["efp"] = np.maximum(var_abs, k * out["var_moy_60j"]) * np.sqrt(10)
+    out["fp"] = np.maximum(var_abs, (3 + k_add) * out["var_moy_60j"])
     return out
 
 
@@ -366,6 +388,26 @@ with st.sidebar:
         format_func=lambda x: f"{x:.1f} %",
     )
     alpha = alpha_pct / 100
+
+    st.markdown("---")
+    decision_method_label = st.radio(
+        "Règle de décision (Kupiec, Christoffersen)",
+        options=[
+            "Valeur critique fixe (seuil 1%, mémoire)",
+            "p-value (seuil 5%)",
+        ],
+        index=0,
+    )
+    decision_method = "critical" if decision_method_label.startswith("Valeur critique") else "pvalue"
+    seuil_pvalue = 0.05
+
+    if decision_method == "critical":
+        st.caption(
+            "Valeurs critiques utilisées (seuil 1%) : "
+            "χ²₀,₉₉;₁ = 6,635 (Kupiec, indépendance) · χ²₀,₉₉;₂ = 9,210 (couverture conditionnelle)."
+        )
+    else:
+        st.caption("Décision basée sur la p-value de chaque test, comparée à 5%.")
 
     st.markdown("---")
     st.caption(
@@ -424,16 +466,22 @@ n_obs = len(df_bt)
 n_viol = int(df_bt["violation"].sum())
 taux_viol = n_viol / n_obs if n_obs > 0 else np.nan
 
-kupiec_res = kupiec_test(n_viol, n_obs, alpha)
-ind_res = christoffersen_independence_test(df_bt["violation"].values)
-joint_res = christoffersen_joint_test(kupiec_res["LR"], ind_res["LR_ind"])
+kupiec_res = kupiec_test(n_viol, n_obs, alpha, decision_method=decision_method, seuil_pvalue=seuil_pvalue)
+ind_res = christoffersen_independence_test(
+    df_bt["violation"].values, decision_method=decision_method, seuil_pvalue=seuil_pvalue
+)
+joint_res = christoffersen_joint_test(
+    kupiec_res["LR"], ind_res["LR_ind"], decision_method=decision_method, seuil_pvalue=seuil_pvalue
+)
 tl = traffic_light_zone(n_viol, n_obs)
 lo, hi = binomial_confidence_bounds(n_obs, alpha)
-df_efp = compute_efp(df_bt, var_col="var_estimee", k=tl["multiplicateur"])
-efp_dernier = df_efp["efp"].iloc[-1]
-var_t1_dernier = df_efp["var_abs"].iloc[-1]
+
+k_add = tl["multiplicateur"] - 3.0  # majoration additionnelle (0 en zone verte)
+df_efp = compute_efp(df_bt, var_col="var_estimee", k_add=k_add)
+fp_dernier = df_efp["fp"].iloc[-1]
+var_t_dernier = df_efp["var_abs"].iloc[-1]
 var_moy60_dernier = df_efp["var_moy_60j"].iloc[-1]
-composante_active = "VaR_t-1" if var_t1_dernier >= tl["multiplicateur"] * var_moy60_dernier else "k × moyenne 60j"
+composante_active = "VaR_t" if var_t_dernier >= (3 + k_add) * var_moy60_dernier else "(3 + k_add) × moyenne 60j"
 
 # ==============================================================================
 # NAVIGATION PRINCIPALE
@@ -573,6 +621,12 @@ $$
 """
     )
 
+    if decision_method == "critical":
+        regle_kupiec = f"Rejet si LR_POF > {CHI2_CRIT_1DDL:.3f} (χ²₀,₉₉;₁, seuil 1%)"
+    else:
+        regle_kupiec = f"Rejet si p-value < {seuil_pvalue:.0%}"
+    st.caption(f"Règle de décision active : {regle_kupiec}")
+
     k1, k2, k3, k4 = st.columns(4)
     with k1:
         kpi_card("Taux observé (π̂)", f"{kupiec_res['pi_hat']:.2%}")
@@ -581,7 +635,7 @@ $$
     with k3:
         kpi_card("p-value", f"{kupiec_res['p_value']:.4f}")
     with k4:
-        kpi_card("Décision (5%)", "Rejetée" if kupiec_res["reject"] else "Non rejetée")
+        kpi_card("Décision", "Rejetée" if kupiec_res["reject"] else "Non rejetée")
 
     if kupiec_res["reject"]:
         verdict_box(
@@ -630,6 +684,12 @@ $$
 """
         )
 
+        if decision_method == "critical":
+            regle_ind = f"Rejet si LR_ind > {CHI2_CRIT_1DDL:.3f} (χ²₀,₉₉;₁, seuil 1%)"
+        else:
+            regle_ind = f"Rejet si p-value < {seuil_pvalue:.0%}"
+        st.caption(f"Règle de décision active : {regle_ind}")
+
         matrix_df = pd.DataFrame(
             {
                 "Vers 0 (pas de violation)": [ind_res["n00"], ind_res["n10"]],
@@ -653,7 +713,7 @@ $$
                 kpi_card("p-value", f"{ind_res['p_value']:.4f}" if np.isfinite(ind_res["p_value"]) else "N/A")
             with i3:
                 kpi_card(
-                    "Décision (5%)",
+                    "Décision",
                     "N/A" if ind_res["reject"] is None else ("Rejetée" if ind_res["reject"] else "Non rejetée"),
                 )
 
@@ -699,6 +759,13 @@ LR_{cc} = LR_{POF} + LR_{ind} \;\sim\; \chi^2(2)
 $$
 """
         )
+
+        if decision_method == "critical":
+            regle_cc = f"Rejet si LR_cc > {CHI2_CRIT_2DDL:.3f} (χ²₀,₉₉;₂, seuil 1%)"
+        else:
+            regle_cc = f"Rejet si p-value < {seuil_pvalue:.0%}"
+        st.caption(f"Règle de décision active : {regle_cc}")
+
         j1, j2, j3 = st.columns(3)
         with j1:
             kpi_card("LR_cc", f"{joint_res['LR_cc']:.4f}" if np.isfinite(joint_res["LR_cc"]) else "N/A")
@@ -706,7 +773,7 @@ $$
             kpi_card("p-value", f"{joint_res['p_value']:.4f}" if np.isfinite(joint_res["p_value"]) else "N/A")
         with j3:
             kpi_card(
-                "Décision (5%)",
+                "Décision",
                 "N/A" if joint_res["reject"] is None else ("Rejetée" if joint_res["reject"] else "Non rejetée"),
             )
 
@@ -727,6 +794,51 @@ $$
                 "(absence de violations consécutives, n₁₁ = 0).",
                 SLATE,
             )
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("##### Grille de diagnostic en cas de rejet")
+        seuil_aff = CHI2_CRIT_1DDL if decision_method == "critical" else seuil_pvalue
+        if decision_method == "critical":
+            rejet_pof = kupiec_res["LR"] > CHI2_CRIT_1DDL
+            rejet_ind = np.isfinite(ind_res["LR_ind"]) and ind_res["LR_ind"] > CHI2_CRIT_1DDL
+        else:
+            rejet_pof = kupiec_res["p_value"] < seuil_pvalue
+            rejet_ind = np.isfinite(ind_res["p_value"]) and ind_res["p_value"] < seuil_pvalue
+
+        diag_df = pd.DataFrame(
+            {
+                "Cas": [
+                    "Rejet sur la fréquence",
+                    "Rejet sur l'indépendance",
+                    "Rejet global",
+                ],
+                "LR_POF": ["> seuil", "≤ seuil", "> seuil"],
+                "LR_ind": ["≤ seuil", "> seuil", "> seuil"],
+                "Diagnostic": [
+                    "Le nombre total de violations est incorrect : mauvaise calibration du modèle.",
+                    "Les violations présentent un regroupement temporel : problème dans la "
+                    "modélisation de la dynamique de volatilité.",
+                    "Le modèle est défaillant à la fois en calibration et en indépendance.",
+                ],
+            }
+        )
+        st.dataframe(diag_df, use_container_width=True, hide_index=True)
+
+        if rejet_pof or rejet_ind:
+            if rejet_pof and rejet_ind:
+                cas_actif = "Rejet global"
+            elif rejet_pof:
+                cas_actif = "Rejet sur la fréquence"
+            else:
+                cas_actif = "Rejet sur l'indépendance"
+            st.info(f"📍 Diagnostic actuel : **{cas_actif}**")
+        elif ind_res["reject"] is None:
+            st.caption(
+                "Diagnostic non applicable : la composante d'indépendance n'a pas pu "
+                "être calculée (voir ci-dessus)."
+            )
+        else:
+            st.caption("Diagnostic non applicable : aucun rejet sur les deux composantes.")
 
 # ------------------------------------------------------------------------------
 # ONGLET 4 — TRAFIC LIGHT
@@ -778,40 +890,41 @@ with tab_traffic:
 # ONGLET 5 — EXIGENCES EN FONDS PROPRES (EFP)
 # ------------------------------------------------------------------------------
 with tab_efp:
-    section_header("Étape 6", "Exigences en Fonds Propres (EFP) — Approche modèles internes")
+    section_header("Étape 6", "Exigences en Fonds Propres (FP) — Approche modèles internes")
 
     st.markdown(
         r"""
-**Approche modèles internes (Bâle II/III)** : l'exigence en fonds propres au
-titre du risque de marché est calculée à partir de la VaR, ajustée du
-multiplicateur réglementaire $k$ déterminé par la zone Trafic Light, et
-convertie sur un horizon réglementaire de 10 jours.
+**Approche modèles internes (Bâle II)** : l'exigence en fonds propres au titre
+du risque de marché est calculée à partir de la VaR du jour, comparée à une
+moyenne mobile des VaR sur 60 jours majorée du facteur réglementaire.
 
 $$
-EFP_t = \max\Big(VaR_{t-1} \;;\; k \times \overline{VaR}_{60j}\Big) \times \sqrt{10}
+FP_t = \max\Big(VaR_t \;;\; (3 + k_{add}) \times \overline{VaR}_{60j}\Big)
 $$
 
-avec : $VaR_{t-1}$ la dernière VaR (1 jour, valeur absolue) disponible,
+avec : $VaR_t$ la VaR (1 jour, valeur absolue) du jour courant,
 $\overline{VaR}_{60j}$ la moyenne mobile des VaR (1 jour) sur les 60 derniers
-jours, $k$ le facteur multiplicateur (issu du Trafic Light), et $\sqrt{10}$ le
-facteur de conversion VaR 1 jour → VaR 10 jours.
+jours, et $k_{add}$ le facteur de majoration additionnel déterminé par la zone
+Trafic Light (0 en zone Verte, jusqu'à 0,85 en zone Jaune, 1,00 en zone Rouge),
+de sorte que $(3+k_{add})$ correspond au multiplicateur affiché dans l'onglet
+Trafic Light.
 """
     )
 
     e1, e2, e3, e4 = st.columns(4)
     with e1:
-        kpi_card("Facteur k (Trafic Light)", f"{tl['multiplicateur']:.2f}", f"Zone {tl['zone']}")
+        kpi_card("Facteur (3 + k_add)", f"{3 + k_add:.2f}", f"Zone {tl['zone']} · k_add = {k_add:.2f}")
     with e2:
-        kpi_card("VaR_t-1 (dernière)", f"{var_t1_dernier:,.0f}".replace(",", " "), "MAD, 1 jour")
+        kpi_card("VaR_t (dernière)", f"{var_t_dernier:,.0f}".replace(",", " "), "MAD, 1 jour")
     with e3:
         kpi_card("Moyenne VaR 60j", f"{var_moy60_dernier:,.0f}".replace(",", " "), "MAD, 1 jour")
     with e4:
-        kpi_card("EFP (dernière date)", f"{efp_dernier:,.0f}".replace(",", " "), "MAD, horizon 10 jours")
+        kpi_card("FP (dernière date)", f"{fp_dernier:,.0f}".replace(",", " "), "MAD")
 
     verdict_box(
         "Composante retenue",
         f"À la dernière date, le maximum est atteint par <b>{composante_active}</b> "
-        f"— c'est cette composante (avant application de √10) qui détermine l'EFP.",
+        f"— c'est cette composante qui détermine l'exigence en fonds propres.",
         GOLD,
     )
 
@@ -821,15 +934,15 @@ facteur de conversion VaR 1 jour → VaR 10 jours.
         name="VaR (1 jour)", line=dict(color=BLUE, width=1.3),
     ))
     fig_efp.add_trace(go.Scatter(
-        x=df_efp["value_date"], y=tl["multiplicateur"] * df_efp["var_moy_60j"], mode="lines",
-        name="k × moyenne VaR 60j", line=dict(color=GOLD, width=1.3, dash="dot"),
+        x=df_efp["value_date"], y=(3 + k_add) * df_efp["var_moy_60j"], mode="lines",
+        name="(3 + k_add) × moyenne VaR 60j", line=dict(color=GOLD, width=1.3, dash="dot"),
     ))
     fig_efp.add_trace(go.Scatter(
-        x=df_efp["value_date"], y=df_efp["efp"], mode="lines",
-        name="EFP (horizon 10 jours)", line=dict(color=RED, width=2),
+        x=df_efp["value_date"], y=df_efp["fp"], mode="lines",
+        name="FP", line=dict(color=RED, width=2),
     ))
     fig_efp.update_layout(
-        **PLOT_TEMPLATE, title="Évolution de l'EFP dans le temps",
+        **PLOT_TEMPLATE, title="Évolution des exigences en fonds propres dans le temps",
         xaxis_title="Date", yaxis_title="Montant (MAD)", height=420,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
@@ -837,19 +950,19 @@ facteur de conversion VaR 1 jour → VaR 10 jours.
 
     st.markdown("##### Détail des 10 dernières observations")
     st.dataframe(
-        df_efp[["value_date", "var_abs", "var_moy_60j", "efp"]].tail(10).rename(
+        df_efp[["value_date", "var_abs", "var_moy_60j", "fp"]].tail(10).rename(
             columns={
                 "value_date": "Date", "var_abs": "VaR (1j, abs.)",
-                "var_moy_60j": "Moyenne VaR 60j", "efp": "EFP (10j)",
+                "var_moy_60j": "Moyenne VaR 60j", "fp": "FP",
             }
         ),
         use_container_width=True, hide_index=True,
     )
 
     st.caption(
-        "Le facteur multiplicateur k provient de la classification Trafic Light "
-        "(onglet précédent) et reflète la qualité du modèle de VaR sur la période "
-        "de backtesting analysée."
+        "Le facteur k_add provient de la classification Trafic Light (onglet "
+        "précédent) et reflète la qualité du modèle de VaR sur la période de "
+        "backtesting analysée."
     )
 
 # ------------------------------------------------------------------------------
@@ -858,19 +971,25 @@ facteur de conversion VaR 1 jour → VaR 10 jours.
 with tab_report:
     section_header("Synthèse", "Rapport complet du backtesting")
 
+    methode_label = (
+        "Valeur critique fixe (χ², seuil 1%)" if decision_method == "critical" else "p-value (seuil 5%)"
+    )
+
     summary_df = pd.DataFrame(
         {
             "Indicateur": [
+                "Méthode de décision utilisée",
                 "Nombre d'observations", "Nombre de violations", "Taux de violation observé",
                 "Taux théorique (α)", "Test de Kupiec — LR_POF", "Test de Kupiec — p-value",
-                "Test de Kupiec — Décision (5%)", "Christoffersen (indépendance) — LR",
-                "Christoffersen (indépendance) — p-value", "Christoffersen (indépendance) — Décision (5%)",
+                "Test de Kupiec — Décision", "Christoffersen (indépendance) — LR",
+                "Christoffersen (indépendance) — p-value", "Christoffersen (indépendance) — Décision",
                 "Couverture conditionnelle — LR_cc", "Couverture conditionnelle — p-value",
-                "Couverture conditionnelle — Décision (5%)", "Zone Trafic Light",
-                "Facteur multiplicateur indicatif", "VaR_t-1 (dernière, MAD)",
-                "Moyenne VaR 60j (dernière, MAD)", "EFP (dernière date, MAD, horizon 10j)",
+                "Couverture conditionnelle — Décision", "Zone Trafic Light",
+                "Facteur multiplicateur (3 + k_add)", "VaR_t (dernière, MAD)",
+                "Moyenne VaR 60j (dernière, MAD)", "FP (dernière date, MAD)",
             ],
             "Valeur": [
+                methode_label,
                 n_obs, n_viol, f"{taux_viol:.2%}", f"{alpha:.2%}",
                 f"{kupiec_res['LR']:.4f}", f"{kupiec_res['p_value']:.4f}",
                 "Rejetée" if kupiec_res["reject"] else "Non rejetée",
@@ -881,17 +1000,17 @@ with tab_report:
                 f"{joint_res['p_value']:.4f}" if np.isfinite(joint_res["p_value"]) else "N/A",
                 "Rejetée" if joint_res["reject"] else ("Non rejetée" if joint_res["reject"] is False else "N/A"),
                 tl["zone"], f"{tl['multiplicateur']:.2f}",
-                f"{var_t1_dernier:,.2f}", f"{var_moy60_dernier:,.2f}", f"{efp_dernier:,.2f}",
+                f"{var_t_dernier:,.2f}", f"{var_moy60_dernier:,.2f}", f"{fp_dernier:,.2f}",
             ],
         }
     )
-    st.dataframe(summary_df, use_container_width=True, hide_index=True, height=620)
+    st.dataframe(summary_df, use_container_width=True, hide_index=True, height=660)
 
     summary_buf = io.BytesIO()
     with pd.ExcelWriter(summary_buf, engine="openpyxl") as writer:
         df_bt.to_excel(writer, sheet_name="Donnees_Backtesting", index=False)
-        df_efp[["value_date", "var_abs", "var_moy_60j", "efp"]].to_excel(
-            writer, sheet_name="EFP", index=False
+        df_efp[["value_date", "var_abs", "var_moy_60j", "fp"]].to_excel(
+            writer, sheet_name="FP", index=False
         )
         summary_df.to_excel(writer, sheet_name="Synthese", index=False)
 
