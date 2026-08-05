@@ -2,3 +2,4 @@ pandas
 openpyxl 
 scipy 
 plotly
+starlette<1.0
